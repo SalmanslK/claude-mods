@@ -1,0 +1,16 @@
+{
+  "name": "claude-mods",
+  "owner": { "name": "SalmanslK" },
+  "plugins": [
+    {
+      "name": "progress-tracker",
+      "source": "./progress-tracker",
+      "description": "Live, collapsible Session Progress pane that Claude keeps up to date."
+    },
+    {
+      "name": "session-namer",
+      "source": "./session-namer",
+      "description": "Names every session 'Project · Name · YYYY-MM-DD HH:mm'."
+    }
+  ]
+}

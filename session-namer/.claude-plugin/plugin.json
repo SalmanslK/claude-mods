@@ -1,0 +1,6 @@
+{
+  "name": "session-namer",
+  "version": "0.1.0",
+  "description": "Names every session 'Project · Name · YYYY-MM-DD HH:mm' so sessions sort by project and show when they started.",
+  "types": "./types/index.d.ts"
+}
