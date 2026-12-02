@@ -8,7 +8,7 @@ A live **Session Progress** pane that Claude keeps up to date as it works, so yo
 
 ```
 IN PROGRESS                               45% Overall
-Opus 5.5 · high effort
+Opus 5.5 · high effort · context 62%
 2 of 6 done · ~12m left                       ▾ hide
 [x] Inspect UI 4m
 [x] Write mod 18m
@@ -20,14 +20,18 @@ Opus 5.5 · high effort
 Needs you: Which database should I use?
 ```
 
-- The model and effort level in use are shown under the heading, and update when you switch them.
+- The model, effort level and how full the context is (with a "compact soon" hint from 80%) show under the heading, and follow `/model` and `/effort`.
+- The pane opens with the first task, so an idle session stays clear.
+- Agents still at work that no task row shows (background agents, teammates) are listed under the tasks.
+- When a usage limit stops the work, the pane and status line say until when, and a notification fires if a task was in progress.
 - Done tasks are ticked and crossed out; the task in progress shows its %; `[!]` waits on you.
 - Overall % is finished work over all work found so far, weighted by each task's effort.
 - Time per task and a rough time left; helper agents appear under the task they serve.
 - `▾ hide` removes the whole pane; a small `▸ 45%` stays beside the prompt. `/tracker` brings it back (`/tracker hide|reset` too).
 - A desktop notification when Claude needs your input or finishes everything.
 - Survives context compaction and resumed sessions.
-- Each finished task is also written to a private daily journal, `<config dir>/progress-journal/YYYY-MM-DD.md`, as evidence for standups.
+- Each finished task is also written to one private daily journal for all your Claude accounts, `~/.claude/progress-journal/YYYY-MM-DD.md` (set `CLAUDE_PROGRESS_JOURNAL` to move it), as evidence for standups.
+- The pane docks on the right in Claude Code's fullscreen layout (`/tui`, or `CLAUDE_CODE_NO_FLICKER=1`); otherwise it sits above the prompt.
 
 ## session-namer
 

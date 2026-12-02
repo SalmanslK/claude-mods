@@ -39,6 +39,10 @@ export type Tracker = {
 export type TrackerRuntime = {
   model?: string
   effort?: string
+  /** How full the context window is, 0-100, after the main loop's last response. */
+  contextPercent?: number
+  /** Set while a usage limit stopped the work: when it resets (ISO 8601). */
+  limitResetsAt?: string
 }
 
 declare module 'claude-code' {

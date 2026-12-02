@@ -26,6 +26,22 @@ const STATUSES: readonly TrackerStatus[] = ['pending', 'in_progress', 'completed
 
 // ---------- pure helpers ----------
 
+/** "00:50" for an ISO time, in local time; the raw text if it does not parse. */
+function clockTime(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+/** The reset time of a usage limit still in force, else undefined. */
+export function activeLimit(r: TrackerRuntime, now: number): string | undefined {
+  if (!r.limitResetsAt) return undefined
+  const at = new Date(r.limitResetsAt).getTime()
+
+  return Number.isNaN(at) || at > now ? clockTime(r.limitResetsAt) : undefined
+}
+
 /** "claude-opus-5-5[1m]" -> "Opus 5.5 (1M)"; "opus" -> "Opus"; anything else as given. */
 export function modelLabel(id: string): string {
   const wide = /\[1m\]/i.test(id) ? ' (1M)' : ''
@@ -38,9 +54,13 @@ export function modelLabel(id: string): string {
   return id
 }
 
-/** "Opus 5.5 · high effort", or undefined before anything is known. */
+/** "Opus 5.5 · high effort · context 62%", or undefined before anything is known. */
 export function runtimeLabel(r: TrackerRuntime): string | undefined {
-  const parts = [r.model ? modelLabel(r.model) : undefined, r.effort ? `${r.effort} effort` : undefined]
+  const ctx =
+    r.contextPercent === undefined
+      ? undefined
+      : `context ${r.contextPercent}%${r.contextPercent >= 80 ? ' (compact soon)' : ''}`
+  const parts = [r.model ? modelLabel(r.model) : undefined, r.effort ? `${r.effort} effort` : undefined, ctx]
   const known = parts.filter(Boolean)
 
   return known.length > 0 ? known.join(' · ') : undefined
@@ -195,14 +215,16 @@ function snapshot(t: Tracker): string {
 
 // The model and effort stay in the pane: Claude Code's own footer already shows
 // the effort, and a status entry with no tasks is noise.
-function statusLine(t: Tracker): string | undefined {
+function statusLine(t: Tracker, limitResetsAt?: string): string | undefined {
   if (t.tasks.length === 0) return undefined
   const done = t.tasks.filter(task => task.status === 'completed').length
   const active = t.tasks.find(task => task.status === 'in_progress')
   const now = active ? ` · ${active.title} ${active.progress}%` : ''
   const flag = t.blocker ? ' · needs you' : ''
 
-  return `◐ ${overall(t)}% · ${done}/${t.tasks.length}${now}${flag}`
+  const limit = limitResetsAt ? ` · usage limit until ${clockTime(limitResetsAt)}` : ''
+
+  return `◐ ${overall(t)}% · ${done}/${t.tasks.length}${now}${flag}${limit}`
 }
 
 function isTracker(v: unknown): v is Tracker {
@@ -273,6 +295,8 @@ async function commit(
   const now = await $.clock.now()
   await update($, tracker, t => ({ ...change(t, now), updatedAt: now }))
   const next = await read($, tracker)
+  // The pane appears with the first task, not before: an empty one is noise.
+  if (before.tasks.length === 0 && next.tasks.length > 0 && !(await read($, collapsed))) void openPane($)
   await persist($, next)
   await alert($, before, next)
   await journal($, before, next, now)
@@ -304,13 +328,18 @@ function pad(n: number): string {
   return String(n).padStart(2, '0')
 }
 
-/** The private journal folder: beside Claude Code's own config, never in a repository. */
+/**
+ * The private journal folder, never in a repository: one for every Claude
+ * account on the machine (`~/.claude/progress-journal`), whichever
+ * CLAUDE_CONFIG_DIR a session runs under, so a day's work reads in one file.
+ * CLAUDE_PROGRESS_JOURNAL moves it.
+ */
 async function journalDir($: EngineInterface): Promise<string | undefined> {
-  const config = await $.env.get('CLAUDE_CONFIG_DIR')
+  const own = asString(await $.env.get('CLAUDE_PROGRESS_JOURNAL'))
+  if (own) return own.replace(/[\\/]+$/, '')
   const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
-  const base = config ?? (home ? `${home}/.claude` : undefined)
 
-  return base ? `${base.replace(/[\\/]+$/, '')}/progress-journal` : undefined
+  return home ? `${home.replace(/[\\/]+$/, '')}/.claude/progress-journal` : undefined
 }
 
 /**
@@ -424,7 +453,7 @@ export const register: Register = on => {
       return { ...(m ? { model: m } : {}), ...(level ? { effort: level } : {}) }
     })
     $.ui.status(statusLine(await read($, tracker)))
-    if (e.isInteractive && !(await read($, collapsed))) void openPane($)
+    if (e.isInteractive && !(await read($, collapsed)) && (await read($, tracker)).tasks.length > 0) void openPane($)
     // Elapsed times move on their own: redraw once a minute, only while something runs.
     $.clock.every(60000, () => {
       void (async () => {
@@ -453,7 +482,60 @@ export const register: Register = on => {
       }
     }
 
-    return yield* next(e)
+    const result = yield* next(e)
+    if (e.agentId === undefined) {
+      try {
+        const percent = (await $.session.usage()).context.percent
+        if (percent !== undefined && Math.round(percent) !== (await read($, runtime)).contextPercent) {
+          await update($, runtime, r => ({ ...r, contextPercent: Math.round(percent) }))
+        }
+      } catch {
+        // No reading yet: the pane leaves the context figure out.
+      }
+    }
+
+    return result
+  })
+
+  // A new main turn means work goes on: any usage-limit pause is over.
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined && (await read($, runtime)).limitResetsAt) {
+      await update($, runtime, ({ limitResetsAt: _l, ...r }) => r)
+      $.ui.status(statusLine(await read($, tracker)))
+    }
+
+    return next(e)
+  })
+
+  // A main turn that died on an error while a usage window is full: the work
+  // waits for that window to reset, so say so instead of looking busy.
+  on('turn.complete', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId !== undefined || e.reason !== 'error') return result
+    try {
+      const full = (await $.session.usage()).rateLimits
+        .filter(l => l.percentUsed >= 100 && l.resetsAt)
+        .sort((a, b) => String(b.resetsAt).localeCompare(String(a.resetsAt)))[0]
+      if (full?.resetsAt) {
+        const resetsAt = full.resetsAt
+        await update($, runtime, r => ({ ...r, limitResetsAt: resetsAt }))
+        const t = await read($, tracker)
+        $.ui.status(statusLine(t, resetsAt))
+        if (t.tasks.some(task => task.status === 'in_progress')) {
+          try {
+            await $.ui.notify(`Usage limit reached: send a prompt after ${clockTime(resetsAt)} to continue.`, {
+              title: 'Claude Code progress',
+            })
+          } catch {
+            // Notifications off: the pane says it.
+          }
+        }
+      }
+    } catch {
+      // No usage reading: nothing to add.
+    }
+
+    return result
   })
 
   // ---------- the model's own tool ----------
@@ -507,7 +589,16 @@ export const register: Register = on => {
     return ran
   })
 
+  // Agents come and go: redraw so the pane's agent rows follow.
+  on('agent.spawn', async ($, e, next) => {
+    const result = await next(e)
+    await update($, tick, n => n + 1)
+
+    return result
+  })
+
   on('agent.report', async ($, e, next) => {
+    await update($, tick, n => n + 1)
     const t = await read($, tracker)
     if ((t.helpers ?? []).some(h => h.id === e.agentId && h.status === 'running')) {
       await commit($, (prev, now) => ({
@@ -674,13 +765,26 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const t = await read($, tracker)
-    const rt = runtimeLabel(await read($, runtime))
+    const rtState = await read($, runtime)
+    const rt = runtimeLabel(rtState)
     await read($, tick) // redraws elapsed times each minute
     const now = await $.clock.now()
     const pct = overall(t)
     const done = t.tasks.filter(task => task.status === 'completed').length
     const left = timeLeft(t, now)
     const helpers = t.helpers ?? []
+    const limit = activeLimit(rtState, now)
+    // Agents still at work that no task row shows: background ones, teammates,
+    // ones started before the tracker had tasks.
+    let others: { id: string; label: string; status: string }[] = []
+    try {
+      const shown = new Set(helpers.filter(h => h.status === 'running').map(h => h.id))
+      others = (await $.agent.list())
+        .filter(a => ['pending', 'running', 'waiting'].includes(a.status) && !shown.has(a.id))
+        .map(a => ({ id: a.id, label: a.description || a.type, status: a.status }))
+    } catch {
+      // No agent list here: the task rows still show their helpers.
+    }
     const taskIds = new Set(t.tasks.map(task => task.id))
     const helperRows = (parentId: string | undefined) =>
       helpers
@@ -714,7 +818,7 @@ export const register: Register = on => {
       <Box flexDirection="column">
         <Box flexDirection="row" justifyContent="space-between">
           <Text bold>{heading(t)}</Text>
-          <Text bold>{pct}% Overall</Text>
+          {t.tasks.length > 0 ? <Text bold>{pct}% Overall</Text> : null}
         </Box>
         {rt && (
           <Text dimColor wrap="truncate-end">
@@ -754,6 +858,15 @@ export const register: Register = on => {
           return [row, ...helperRows(task.id)]
         })}
         {helperRows(undefined)}
+        {others.length > 0 && <Text dimColor>{`Agents at work (${others.length}):`}</Text>}
+        {others.slice(0, 6).map(a => (
+          <Text key={a.id} dimColor wrap="truncate-end">
+            {'    ↳ '}
+            {a.label} · {a.status}
+          </Text>
+        ))}
+        {others.length > 6 && <Text dimColor>{`    … and ${others.length - 6} more`}</Text>}
+        {limit && <Text bold>{`Usage limit reached: send a prompt after ${limit} to continue.`}</Text>}
         {t.blocker && (
           <Text dimColor maxLines={2}>
             Needs you: {t.blocker}
