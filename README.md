@@ -20,7 +20,7 @@ Opus 5.5 · high effort
 Needs you: Which database should I use?
 ```
 
-- The model and effort level in use are shown under the heading and in the status line, and update when you switch them.
+- The model and effort level in use are shown under the heading, and update when you switch them.
 - Done tasks are ticked and crossed out; the task in progress shows its %; `[!]` waits on you.
 - Overall % is finished work over all work found so far, weighted by each task's effort.
 - Time per task and a rough time left; helper agents appear under the task they serve.

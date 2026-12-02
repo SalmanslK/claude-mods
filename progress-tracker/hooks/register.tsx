@@ -193,15 +193,16 @@ function snapshot(t: Tracker): string {
   return `Session progress tracker (${heading(t)}, ${overall(t)}% overall):\n${lines.join('\n')}${blocker}${paused}`
 }
 
-function statusLine(t: Tracker, r: TrackerRuntime = {}): string | undefined {
-  const rt = runtimeLabel(r)
-  if (t.tasks.length === 0) return rt
+// The model and effort stay in the pane: Claude Code's own footer already shows
+// the effort, and a status entry with no tasks is noise.
+function statusLine(t: Tracker): string | undefined {
+  if (t.tasks.length === 0) return undefined
   const done = t.tasks.filter(task => task.status === 'completed').length
   const active = t.tasks.find(task => task.status === 'in_progress')
   const now = active ? ` · ${active.title} ${active.progress}%` : ''
   const flag = t.blocker ? ' · needs you' : ''
 
-  return `◐ ${overall(t)}% · ${done}/${t.tasks.length}${now}${flag}${rt ? ` · ${rt}` : ''}`
+  return `◐ ${overall(t)}% · ${done}/${t.tasks.length}${now}${flag}`
 }
 
 function isTracker(v: unknown): v is Tracker {
@@ -253,7 +254,7 @@ const SCHEMA = {
 }
 
 async function persist($: EngineInterface, t: Tracker): Promise<void> {
-  $.ui.status(statusLine(t, await read($, runtime)))
+  $.ui.status(statusLine(t))
   try {
     const id = await $.session.id()
     await $.store.set(STORE_PREFIX + id, t)
@@ -422,7 +423,7 @@ export const register: Register = on => {
 
       return { ...(m ? { model: m } : {}), ...(level ? { effort: level } : {}) }
     })
-    $.ui.status(statusLine(await read($, tracker), await read($, runtime)))
+    $.ui.status(statusLine(await read($, tracker)))
     if (e.isInteractive && !(await read($, collapsed))) void openPane($)
     // Elapsed times move on their own: redraw once a minute, only while something runs.
     $.clock.every(60000, () => {
@@ -448,7 +449,7 @@ export const register: Register = on => {
       const effort = e.effort !== undefined ? String(e.effort) : ((await currentEffort($)) ?? was.effort)
       if (was.model !== e.model || was.effort !== effort) {
         await update($, runtime, () => ({ model: e.model, ...(effort ? { effort } : {}) }))
-        $.ui.status(statusLine(await read($, tracker), await read($, runtime)))
+        $.ui.status(statusLine(await read($, tracker)))
       }
     }
 
