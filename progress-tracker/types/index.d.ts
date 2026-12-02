@@ -35,6 +35,12 @@ export type Tracker = {
   updatedAt: number
 }
 
+/** The main conversation's model and effort, as its last request sent them. */
+export type TrackerRuntime = {
+  model?: string
+  effort?: string
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'progress-tracker': {
@@ -43,6 +49,7 @@ declare module 'claude-code' {
       needsResync: boolean
       /** Bumped each minute while work runs, so elapsed times redraw. */
       tick: number
+      runtime: TrackerRuntime
     }
   }
 }

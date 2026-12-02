@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Tracker, TrackerHelper, TrackerStatus, TrackerTask } from '../types'
+import type { Tracker, TrackerHelper, TrackerRuntime, TrackerStatus, TrackerTask } from '../types'
 
 const PANE = 'session-progress'
 const TITLE = 'Session Progress'
@@ -19,11 +19,32 @@ const tracker = atom({ plugin: 'progress-tracker', key: 'tracker' } as const, EM
 const collapsed = atom({ plugin: 'progress-tracker', key: 'isCollapsed' } as const, false)
 const resync = atom({ plugin: 'progress-tracker', key: 'needsResync' } as const, false)
 const tick = atom({ plugin: 'progress-tracker', key: 'tick' } as const, 0)
+const runtime = atom({ plugin: 'progress-tracker', key: 'runtime' } as const, {} as TrackerRuntime)
 const HELPERS_KEEP = 20
 
 const STATUSES: readonly TrackerStatus[] = ['pending', 'in_progress', 'completed', 'blocked']
 
 // ---------- pure helpers ----------
+
+/** "claude-opus-5-5[1m]" -> "Opus 5.5 (1M)"; "opus" -> "Opus"; anything else as given. */
+export function modelLabel(id: string): string {
+  const wide = /\[1m\]/i.test(id) ? ' (1M)' : ''
+  const bare = id.replace(/\[[^\]]*\]/g, '').replace(/^.*\//, '').replace(/^(us|eu|apac|global)\.anthropic\./, '')
+  const m = /^(?:claude-)?([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:-v\d.*)?$/i.exec(bare)
+  const cap = (w: string) => w.charAt(0).toUpperCase() + w.slice(1)
+  if (m) return `${cap(m[1]!)} ${m[2]}${m[3] ? `.${m[3]}` : ''}${wide}`
+  if (/^[a-z]+$/i.test(bare)) return `${cap(bare)}${wide}`
+
+  return id
+}
+
+/** "Opus 5.5 · high effort", or undefined before anything is known. */
+export function runtimeLabel(r: TrackerRuntime): string | undefined {
+  const parts = [r.model ? modelLabel(r.model) : undefined, r.effort ? `${r.effort} effort` : undefined]
+  const known = parts.filter(Boolean)
+
+  return known.length > 0 ? known.join(' · ') : undefined
+}
 
 function clamp(n: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, n))
@@ -172,14 +193,15 @@ function snapshot(t: Tracker): string {
   return `Session progress tracker (${heading(t)}, ${overall(t)}% overall):\n${lines.join('\n')}${blocker}${paused}`
 }
 
-function statusLine(t: Tracker): string | undefined {
-  if (t.tasks.length === 0) return undefined
+function statusLine(t: Tracker, r: TrackerRuntime = {}): string | undefined {
+  const rt = runtimeLabel(r)
+  if (t.tasks.length === 0) return rt
   const done = t.tasks.filter(task => task.status === 'completed').length
   const active = t.tasks.find(task => task.status === 'in_progress')
   const now = active ? ` · ${active.title} ${active.progress}%` : ''
   const flag = t.blocker ? ' · needs you' : ''
 
-  return `◐ ${overall(t)}% · ${done}/${t.tasks.length}${now}${flag}`
+  return `◐ ${overall(t)}% · ${done}/${t.tasks.length}${now}${flag}${rt ? ` · ${rt}` : ''}`
 }
 
 function isTracker(v: unknown): v is Tracker {
@@ -231,7 +253,7 @@ const SCHEMA = {
 }
 
 async function persist($: EngineInterface, t: Tracker): Promise<void> {
-  $.ui.status(statusLine(t))
+  $.ui.status(statusLine(t, await read($, runtime)))
   try {
     const id = await $.session.id()
     await $.store.set(STORE_PREFIX + id, t)
@@ -361,7 +383,18 @@ export const register: Register = on => {
         // Nothing stored, or the store is unavailable: start empty.
       }
     }
-    $.ui.status(statusLine(await read($, tracker)))
+    try {
+      const model = await $.session.model()
+      const effort = await $.env.get('CLAUDE_EFFORT')
+      await update($, runtime, r => {
+        const level = r.effort ?? effort ?? undefined
+
+        return { model: r.model ?? model, ...(level ? { effort: level } : {}) }
+      })
+    } catch {
+      // Not known yet: the first model request fills it in.
+    }
+    $.ui.status(statusLine(await read($, tracker), await read($, runtime)))
     if (e.isInteractive && !(await read($, collapsed))) void openPane($)
     // Elapsed times move on their own: redraw once a minute, only while something runs.
     $.clock.every(60000, () => {
@@ -375,6 +408,21 @@ export const register: Register = on => {
     })
 
     return next(e)
+  })
+
+  // ---------- model and effort, as the main conversation's requests send them ----------
+
+  on('turn.step', async function* ($, e, next) {
+    if (e.agentId === undefined) {
+      const effort = e.effort === undefined ? undefined : String(e.effort)
+      const was = await read($, runtime)
+      if (was.model !== e.model || was.effort !== effort) {
+        await update($, runtime, () => ({ model: e.model, ...(effort ? { effort } : {}) }))
+        $.ui.status(statusLine(await read($, tracker), await read($, runtime)))
+      }
+    }
+
+    return yield* next(e)
   })
 
   // ---------- the model's own tool ----------
@@ -595,6 +643,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const t = await read($, tracker)
+    const rt = runtimeLabel(await read($, runtime))
     await read($, tick) // redraws elapsed times each minute
     const now = await $.clock.now()
     const pct = overall(t)
@@ -636,6 +685,11 @@ export const register: Register = on => {
           <Text bold>{heading(t)}</Text>
           <Text bold>{pct}% Overall</Text>
         </Box>
+        {rt && (
+          <Text dimColor wrap="truncate-end">
+            {rt}
+          </Text>
+        )}
         <Box flexDirection="row" justifyContent="space-between">
           <Text dimColor>
             {t.tasks.length > 0 ? `${done} of ${t.tasks.length} done${left ? ` · ${left}` : ''}` : ''}

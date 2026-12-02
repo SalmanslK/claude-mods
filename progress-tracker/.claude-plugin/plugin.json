@@ -1,6 +1,6 @@
 {
   "name": "progress-tracker",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A collapsible Session Progress pane that Claude keeps up to date: tasks, in-progress %, overall %, blockers.",
   "types": "./types/index.d.ts"
 }

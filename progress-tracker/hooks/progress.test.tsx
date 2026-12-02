@@ -218,3 +218,18 @@ test('finished tasks are written to the private journal, once each', async ($, o
   expect(lines.length).toBe(2)
   expect(lines[0]).toMatch(/^- \d{2}:\d{2} · Acme · Inspect UI$/)
 })
+
+test('the pane and status line show the model and effort the main loop sends', async ($, on) => {
+  engine(on)
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('turn.step', async function* (_: unknown, e: { turnId: string; index: number }) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const step = $.turn.step({ turnId: 't', index: 0, model: 'claude-sonnet-5-5[1m]', effort: 'xhigh', messageCount: 1 } as never)
+  for await (const _ of step as AsyncIterable<unknown>) {
+    // drain
+  }
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /effort/ }))?.text).toBe('Sonnet 5.5 (1M) · xhigh effort')
+})

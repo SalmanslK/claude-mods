@@ -8,6 +8,7 @@ A live **Session Progress** pane that Claude keeps up to date as it works, so yo
 
 ```
 IN PROGRESS                               45% Overall
+Opus 5.5 · high effort
 2 of 6 done · ~12m left                       ▾ hide
 [x] Inspect UI 4m
 [x] Write mod 18m
@@ -19,6 +20,7 @@ IN PROGRESS                               45% Overall
 Needs you: Which database should I use?
 ```
 
+- The model and effort level in use are shown under the heading and in the status line, and update when you switch them.
 - Done tasks are ticked and crossed out; the task in progress shows its %; `[!]` waits on you.
 - Overall % is finished work over all work found so far, weighted by each task's effort.
 - Time per task and a rough time left; helper agents appear under the task they serve.
