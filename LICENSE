@@ -1,23 +1,21 @@
-Licence
+MIT License
 
-Copyright (c) 2026 Salman Khan. All rights reserved. The author owns this software and keeps every
-right not granted below.
+Copyright (c) 2026 Salman Khan
 
-1. Use. You may install and use the software, and copy it into the projects you work on so that they
-   use it. You may change those copies to suit your projects.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-2. Not allowed without the author's written permission:
-   - publishing, sharing, selling, sublicensing or otherwise distributing the software, or a changed
-     version of it, on its own or inside a template, kit or tool that others install;
-   - removing this notice, or presenting the software or any part of it as your own work.
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
-3. Plugin directories and marketplaces. Anthropic's Claude plugin directory, and any Claude Code plugin
-   marketplace, may list, host, mirror and cache the unchanged software and offer it for people to
-   install. Each person who installs it from there receives it under this licence.
-
-4. Your projects stay yours. A project's own code and documents belong to its owner. The parts of
-   this software inside a project remain the author's, under this licence. A project does not have
-   to carry this file.
-
-5. No warranty. The software is provided "as is", without warranty of any kind. The author is not
-   liable for any claim or damage arising from its use.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

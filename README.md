@@ -30,7 +30,9 @@ Needs you: Which database should I use?
 - `▾ hide` removes the whole pane; a small `▸ 45%` stays beside the prompt. `/tracker` brings it back (`/tracker hide|reset` too).
 - A desktop notification when Claude needs your input or finishes everything.
 - Survives context compaction and resumed sessions.
-- Each finished task is also written to one private daily journal for all your Claude accounts, `~/.claude/progress-journal/YYYY-MM-DD.md` (set `CLAUDE_PROGRESS_JOURNAL` to move it), as evidence for standups.
+- Optional daily journal of finished tasks, `~/.claude/progress-journal/YYYY-MM-DD.md`, for standups (off by default).
+
+Full details, options and what it stores: [progress-tracker/README.md](progress-tracker/README.md).
 - The pane docks on the right in Claude Code's fullscreen layout (`/tui`, or `CLAUDE_CODE_NO_FLICKER=1`); otherwise it sits above the prompt.
 
 ## session-namer
@@ -68,3 +70,7 @@ In the desktop app: click **+** next to the prompt box, then **Plugins**, **Add 
 ## Develop
 
 Each mod has its tests beside its code: `claude plugin test <mod folder>`; `claude plugin validate <mod folder>` checks it as Claude Code will load it.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

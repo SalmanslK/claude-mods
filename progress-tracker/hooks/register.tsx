@@ -328,15 +328,20 @@ function pad(n: number): string {
   return String(n).padStart(2, '0')
 }
 
+/** The `journal` option: off unless the person turns it on. */
+let isJournalOn = false
+
 /**
- * The private journal folder, never in a repository: one for every Claude
- * account on the machine (`~/.claude/progress-journal`), whichever
- * CLAUDE_CONFIG_DIR a session runs under, so a day's work reads in one file.
- * CLAUDE_PROGRESS_JOURNAL moves it.
+ * The private journal folder, never in a repository, or undefined while the
+ * journal is off. On with the `journal` option or by naming a folder in
+ * CLAUDE_PROGRESS_JOURNAL; by default one for every Claude account on the
+ * machine (`~/.claude/progress-journal`), whichever CLAUDE_CONFIG_DIR a
+ * session runs under, so a day's work reads in one file.
  */
 async function journalDir($: EngineInterface): Promise<string | undefined> {
   const own = asString(await $.env.get('CLAUDE_PROGRESS_JOURNAL'))
   if (own) return own.replace(/[\\/]+$/, '')
+  if (!isJournalOn) return undefined
   const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
 
   return home ? `${home.replace(/[\\/]+$/, '')}/.claude/progress-journal` : undefined
@@ -407,7 +412,9 @@ async function collapse($: EngineInterface): Promise<void> {
   await $.ui.close({ id: PANE })
 }
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  isJournalOn = (options as { journal?: unknown } | undefined)?.journal === true
+
   on('session.start', async ($, e, next) => {
     await $.tool.register({
       name: 'update_progress',
@@ -541,12 +548,15 @@ export const register: Register = on => {
   // ---------- the model's own tool ----------
 
   // Answered at tool.call so the person is never asked to permit it.
+  // The engine types a mod's own MCP tool only once the mod has loaded
+  // (.claude-plugin/types/claude-code-mcp), so the name, the input and the
+  // answer are typed here by hand, in this one place.
+  type UpdateInput = { tasks?: unknown; blocker?: unknown; agentId?: string }
+  const answer = (text: string) => ({ result: text }) as never
   on('tool.call', { tool: TOOL as never }, async ($, e) => {
+    const input = e as unknown as UpdateInput
     // A helper agent has a task list of its own: only the main conversation's is the person's.
-    if ((e as { agentId?: string }).agentId) {
-      return { result: 'Ignored: only the main conversation updates the progress tracker.' } as never
-    }
-    const input = e as unknown as { tasks?: unknown; blocker?: unknown }
+    if (input.agentId) return answer('Ignored: only the main conversation updates the progress tracker.')
     const t = await commit($, (prev, now) => {
       const blocker =
         typeof input.blocker === 'string' ? asString(input.blocker) : prev.blocker
@@ -560,7 +570,7 @@ export const register: Register = on => {
     })
     if (!(await read($, collapsed))) void openPane($)
 
-    return { result: `Tracker updated. ${snapshot(t)}` } as never
+    return answer(`Tracker updated. ${snapshot(t)}`)
   })
 
   // ---------- helper agents, shown under the task they serve ----------

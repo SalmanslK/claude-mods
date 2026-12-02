@@ -203,7 +203,7 @@ test('a helper agent cannot overwrite the main task list', async ($, on) => {
   await ui.unmount()
 })
 
-test('finished tasks are written to the private journal, once each', async ($, on) => {
+test('finished tasks are written to the private journal, once each', { options: { journal: true } }, async ($, on) => {
   engine(on)
   const files: Record<string, string> = {}
   const env: Record<string, string> = { CLAUDE_CONFIG_DIR: 'C:/cfg-secondary', USERPROFILE: 'C:/Users/me' }
@@ -330,4 +330,19 @@ test('agents at work that no task shows are listed', async ($, on) => {
   expect((await ui.find({ type: 'Text', text: /Agents at work/ }))?.text).toBe('Agents at work (1):')
   expect((await ui.find({ type: 'Text', text: /Search the docs/ }))?.text).toBe('    ↳ Search the docs · running')
   expect(await ui.find({ type: 'Text', text: /Old job/ })).toBeUndefined()
+})
+
+test('the journal is off unless the person turns it on', async ($, on) => {
+  engine(on)
+  let writes = 0
+  on('env.get', (_, e) => ({ value: (e as { name: string }).name === 'USERPROFILE' ? 'C:/Users/me' : undefined }) as never)
+  on('fs.exists', () => ({ value: false }) as never)
+  on('fs.write', () => {
+    writes += 1
+
+    return { value: undefined } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: TOOL, tasks: PLAN } as never)
+  expect(writes).toBe(0)
 })

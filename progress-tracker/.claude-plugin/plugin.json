@@ -1,6 +1,29 @@
 {
   "name": "progress-tracker",
-  "version": "0.3.0",
-  "description": "A collapsible Session Progress pane that Claude keeps up to date: tasks, in-progress %, overall %, blockers.",
-  "types": "./types/index.d.ts"
+  "version": "0.4.0",
+  "description": "A live Session Progress pane that Claude keeps up to date: tasks, % done, time left, blockers, helper agents, model, effort and context.",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "Salman Khan",
+    "url": "https://github.com/SalmanslK"
+  },
+  "homepage": "https://github.com/SalmanslK/claude-mods/tree/main/progress-tracker",
+  "repository": "https://github.com/SalmanslK/claude-mods",
+  "license": "MIT",
+  "keywords": [
+    "progress",
+    "tasks",
+    "status",
+    "pane",
+    "productivity"
+  ],
+  "icon": "./.claude-plugin/icon.png",
+  "userConfig": {
+    "journal": {
+      "type": "boolean",
+      "title": "Daily journal",
+      "description": "Write each finished task to ~/.claude/progress-journal/YYYY-MM-DD.md, as notes for a standup.",
+      "default": false
+    }
+  }
 }
