@@ -233,3 +233,22 @@ test('the pane and status line show the model and effort the main loop sends', a
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /effort/ }))?.text).toBe('Sonnet 5.5 (1M) · xhigh effort')
 })
+
+test('a step without effort keeps the level already known', async ($, on) => {
+  engine(on)
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('turn.step', async function* (_: unknown, e: { turnId: string; index: number }) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  for (const step of [
+    { index: 0, effort: 'high' },
+    { index: 1 },
+  ]) {
+    for await (const _ of $.turn.step({ turnId: 't', model: 'claude-opus-5-5', messageCount: 1, ...step } as never) as AsyncIterable<unknown>) {
+      // drain
+    }
+  }
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /effort/ }))?.text).toBe('Opus 5.5 · high effort')
+})

@@ -340,6 +340,32 @@ async function journal($: EngineInterface, before: Tracker, after: Tracker, now:
   }
 }
 
+/**
+ * The session's effort level when a request does not say: CLAUDE_EFFORT where
+ * the engine sets it, else the `effortLevel` in the person's settings.
+ */
+async function currentEffort($: EngineInterface): Promise<string | undefined> {
+  try {
+    const env = asString(await $.env.get('CLAUDE_EFFORT'))
+    if (env) return env
+  } catch {
+    // No such variable here: try the settings.
+  }
+  try {
+    const config = await $.env.get('CLAUDE_CONFIG_DIR')
+    const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
+    const base = config ?? (home ? `${home}/.claude` : undefined)
+    if (base === undefined) return undefined
+    const path = `${base.replace(/[\\/]+$/, '')}/settings.json`
+    if (!(await $.fs.exists(path))) return undefined
+    const level = (JSON.parse(await $.fs.read(path)) as { effortLevel?: unknown }).effortLevel
+
+    return asString(level)
+  } catch {
+    return undefined
+  }
+}
+
 /** Transparent: the surface paints no fill under the body, so what is behind shows through. */
 function openPane($: EngineInterface) {
   return $.ui.open({ id: PANE, title: TITLE, backgroundColor: 'transparent' })
@@ -383,17 +409,19 @@ export const register: Register = on => {
         // Nothing stored, or the store is unavailable: start empty.
       }
     }
+    let model: string | undefined
     try {
-      const model = await $.session.model()
-      const effort = await $.env.get('CLAUDE_EFFORT')
-      await update($, runtime, r => {
-        const level = r.effort ?? effort ?? undefined
-
-        return { model: r.model ?? model, ...(level ? { effort: level } : {}) }
-      })
+      model = await $.session.model()
     } catch {
       // Not known yet: the first model request fills it in.
     }
+    const effort = await currentEffort($)
+    await update($, runtime, r => {
+      const m = r.model ?? model
+      const level = r.effort ?? effort
+
+      return { ...(m ? { model: m } : {}), ...(level ? { effort: level } : {}) }
+    })
     $.ui.status(statusLine(await read($, tracker), await read($, runtime)))
     if (e.isInteractive && !(await read($, collapsed))) void openPane($)
     // Elapsed times move on their own: redraw once a minute, only while something runs.
@@ -414,8 +442,10 @@ export const register: Register = on => {
 
   on('turn.step', async function* ($, e, next) {
     if (e.agentId === undefined) {
-      const effort = e.effort === undefined ? undefined : String(e.effort)
       const was = await read($, runtime)
+      // A step often carries no effort (a tool-result step, a model that paces
+      // itself): keep what is known rather than blank it.
+      const effort = e.effort !== undefined ? String(e.effort) : ((await currentEffort($)) ?? was.effort)
       if (was.model !== e.model || was.effort !== effort) {
         await update($, runtime, () => ({ model: e.model, ...(effort ? { effort } : {}) }))
         $.ui.status(statusLine(await read($, tracker), await read($, runtime)))
