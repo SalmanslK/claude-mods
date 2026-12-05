@@ -1,6 +1,6 @@
 {
   "name": "progress-tracker",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "A live Session Progress pane that Claude keeps up to date: tasks, % done, time left, blockers, helper agents, model, effort and context.",
   "types": "./types/index.d.ts",
   "author": {
@@ -19,6 +19,12 @@
   ],
   "icon": "./.claude-plugin/icon.png",
   "userConfig": {
+    "instructions": {
+      "type": "boolean",
+      "title": "Claude updates the pane",
+      "description": "Give Claude the update_progress tool and a short system-prompt section asking it to keep the pane current. Off: the pane only mirrors Claude Code's own TodoWrite and task tools, and adds nothing to the prompt.",
+      "default": true
+    },
     "journal": {
       "type": "boolean",
       "title": "Daily journal",

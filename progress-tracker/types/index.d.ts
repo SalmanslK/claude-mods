@@ -13,6 +13,10 @@ export type TrackerTask = {
   startedAt?: number
   /** When it was marked completed (ms since epoch). */
   finishedAt?: number
+  /** True while in progress with no % given (mirrored tools never send one). */
+  isProgressUnknown?: boolean
+  /** When its first completion was counted (and journaled); a reopened task is not counted twice. */
+  loggedAt?: number
 }
 
 /** A helper agent Claude started, shown under the task it was working on. */
@@ -20,7 +24,7 @@ export type TrackerHelper = {
   id: string
   label: string
   parentId?: string
-  status: 'running' | 'done' | 'failed'
+  status: 'running' | 'done' | 'failed' | 'stopped'
   startedAt: number
   finishedAt?: number
 }
@@ -32,6 +36,10 @@ export type Tracker = {
   blocker?: string
   /** True after the person stopped a turn while a task was in progress. */
   isInterrupted: boolean
+  /** Set while the session sits idle or waits on the person: task clocks stop. */
+  pausedAt?: number
+  /** Who owns the list: Claude's update_progress tool, or a mirrored TodoWrite/task tool. */
+  source?: 'tool' | 'mirror'
   updatedAt: number
 }
 

@@ -12,7 +12,8 @@ const STORE_KEEP = 30
 const EMPTY: Tracker = { tasks: [], isInterrupted: false, updatedAt: 0 }
 
 // Change the shape tag when Tracker's fields change: it declines what an
-// earlier version stored, which outlives a reload.
+// earlier version stored, which outlives a reload. New fields here are all
+// optional, so values stored by 0.4 still read.
 const tracker = atom({ plugin: 'progress-tracker', key: 'tracker' } as const, EMPTY, {
   shape: 'tracker-1',
 })
@@ -21,31 +22,56 @@ const resync = atom({ plugin: 'progress-tracker', key: 'needsResync' } as const,
 const tick = atom({ plugin: 'progress-tracker', key: 'tick' } as const, 0)
 const runtime = atom({ plugin: 'progress-tracker', key: 'runtime' } as const, {} as TrackerRuntime)
 const HELPERS_KEEP = 20
+/** A finished helper with no open task stays this long, then leaves the pane. */
+const HELPER_LINGER_MS = 5 * 60000
+/** A running helper the agent list no longer knows is called stopped after this. */
+const HELPER_GRACE_MS = 2 * 60000
+/** Past this many tasks, finished ones fold into one row but the last few. */
+const FOLD_AFTER = 10
+const FOLD_KEEP_DONE = 2
 
 const STATUSES: readonly TrackerStatus[] = ['pending', 'in_progress', 'completed', 'blocked']
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
 // ---------- pure helpers ----------
 
-/** "00:50" for an ISO time, in local time; the raw text if it does not parse. */
-function clockTime(iso: string): string {
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+function pad(n: number): string {
+  return String(n).padStart(2, '0')
 }
 
-/** The reset time of a usage limit still in force, else undefined. */
+/**
+ * "00:50" for a time later today, "Sat 14:00" within the week, "Dec 12 14:00"
+ * beyond; local time. The raw text if it does not parse.
+ */
+export function clockTime(iso: string, now: number): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const today = new Date(now)
+  if (d.toDateString() === today.toDateString()) return hm
+  if (d.getTime() - now < 6 * 86400000) return `${DAYS[d.getDay()]} ${hm}`
+
+  return `${MONTHS[d.getMonth()]} ${d.getDate()} ${hm}`
+}
+
+/** When a usage limit still in force resets, as a person reads it; else undefined. */
 export function activeLimit(r: TrackerRuntime, now: number): string | undefined {
   if (!r.limitResetsAt) return undefined
   const at = new Date(r.limitResetsAt).getTime()
+  if (Number.isNaN(at)) return r.limitResetsAt
 
-  return Number.isNaN(at) || at > now ? clockTime(r.limitResetsAt) : undefined
+  return at > now ? clockTime(r.limitResetsAt, now) : undefined
 }
 
 /** "claude-opus-5-5[1m]" -> "Opus 5.5 (1M)"; "opus" -> "Opus"; anything else as given. */
 export function modelLabel(id: string): string {
   const wide = /\[1m\]/i.test(id) ? ' (1M)' : ''
-  const bare = id.replace(/\[[^\]]*\]/g, '').replace(/^.*\//, '').replace(/^(us|eu|apac|global)\.anthropic\./, '')
+  const bare = id
+    .replace(/\[[^\]]*\]/g, '')
+    .replace(/^.*\//, '')
+    .replace(/@.*$/, '') // Vertex: claude-sonnet-4-5@20250929
+    .replace(/^(?:(?:us|eu|apac|global)\.)?anthropic\./, '') // Bedrock, with or without a region
   const m = /^(?:claude-)?([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:-v\d.*)?$/i.exec(bare)
   const cap = (w: string) => w.charAt(0).toUpperCase() + w.slice(1)
   if (m) return `${cap(m[1]!)} ${m[2]}${m[3] ? `.${m[3]}` : ''}${wide}`
@@ -88,9 +114,20 @@ function asString(v: unknown): string | undefined {
   return typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined
 }
 
+/** One line of text: a title or note never breaks a pane row or a journal line. */
+function oneLine(v: unknown): string | undefined {
+  const s = asString(v)
+
+  return s === undefined ? undefined : s.replace(/\s+/g, ' ')
+}
+
+function isActive(status: TrackerStatus): boolean {
+  return status === 'in_progress' || status === 'blocked'
+}
+
 /** Builds one task from loose input, keeping what the previous version knew. */
 function toTask(raw: Record<string, unknown>, prev: Map<string, TrackerTask>, now: number): TrackerTask | undefined {
-  const title = asString(raw.title) ?? asString(raw.content) ?? asString(raw.subject)
+  const title = oneLine(raw.title) ?? oneLine(raw.content) ?? oneLine(raw.subject)
   if (title === undefined) return undefined
   const id = asString(raw.id) ?? slug(title)
   const before = prev.get(id)
@@ -99,28 +136,49 @@ function toTask(raw: Record<string, unknown>, prev: Map<string, TrackerTask>, no
     ? (given as TrackerStatus)
     : 'pending'
   const asked = asNumber(raw.progress)
+  // A % carries over only from a task that was already under way with one.
+  const carried =
+    before && isActive(before.status) && !before.isProgressUnknown ? before.progress : undefined
   let progress: number
+  let isProgressUnknown = false
   if (status === 'completed') progress = 100
   else if (status === 'pending') progress = 0
-  // An in-progress task never reads 100% until it is marked completed.
-  else progress = clamp(Math.round(asked ?? before?.progress ?? 0), 0, 99)
+  else {
+    // An in-progress task never reads 100% until it is marked completed.
+    progress = clamp(Math.round(asked ?? carried ?? 0), 0, 99)
+    isProgressUnknown = asked === undefined && carried === undefined
+  }
   const weight = clamp(Math.round(asNumber(raw.weight) ?? before?.weight ?? 1), 1, 5)
-  const note = asString(raw.note)
+  const note = oneLine(raw.note)
 
-  return stamp(before, { id, title, status, progress, weight, ...(note ? { note } : {}) }, now)
+  return stamp(
+    before,
+    {
+      id,
+      title,
+      status,
+      progress,
+      weight,
+      ...(note ? { note } : {}),
+      ...(isProgressUnknown ? { isProgressUnknown } : {}),
+    },
+    now,
+  )
 }
 
-/** Carries start and finish times across updates; sets them as status moves. */
+/** Carries start, finish and journal times across updates; sets them as status moves. */
 function stamp(before: TrackerTask | undefined, task: TrackerTask, now: number): TrackerTask {
-  const { startedAt: _s, finishedAt: _f, ...rest } = task
+  const { startedAt: _s, finishedAt: _f, loggedAt: _l, ...rest } = task
   const startedAt = before?.startedAt ?? (task.status === 'in_progress' ? now : undefined)
   const finishedAt =
     task.status === 'completed' ? (before?.status === 'completed' ? before.finishedAt : now) : undefined
+  const loggedAt = before?.loggedAt
 
   return {
     ...rest,
     ...(startedAt !== undefined ? { startedAt } : {}),
     ...(finishedAt !== undefined ? { finishedAt } : {}),
+    ...(loggedAt !== undefined ? { loggedAt } : {}),
   }
 }
 
@@ -130,30 +188,47 @@ function duration(ms: number): string {
   if (min < 1) return '<1m'
   if (min < 60) return `${min}m`
 
-  return `${Math.floor(min / 60)}h ${String(min % 60).padStart(2, '0')}m`
+  return `${Math.floor(min / 60)}h ${pad(min % 60)}m`
 }
 
-function taskTime(task: TrackerTask, now: number): string | undefined {
+/** Working time of a task: its clock stops while the session is paused. */
+function spentMs(task: TrackerTask, now: number, pausedAt: number | undefined): number {
+  if (task.startedAt === undefined) return 0
+  const end = task.finishedAt ?? Math.min(now, pausedAt ?? now)
+
+  return Math.max(0, end - task.startedAt)
+}
+
+function taskTime(task: TrackerTask, now: number, pausedAt?: number): string | undefined {
   if (task.startedAt === undefined) return undefined
-  const ms = (task.finishedAt ?? now) - task.startedAt
+  const ms = spentMs(task, now, pausedAt)
 
   // Under a minute says nothing useful: leave the row clean.
   return ms < 60000 ? undefined : duration(ms)
 }
 
 /**
- * A rough time left: time spent so far scaled by the share still to do.
- * Shown only once there is enough to go on (10%+ done, a minute+ spent).
+ * A rough time left: the pace of the tasks that were timed, applied to the work
+ * still to do. Shown only once there is enough to go on (10%+ of the work done
+ * on the clock, a minute+ spent).
  */
 export function timeLeft(t: Tracker, now: number): string | undefined {
-  const spent = t.tasks.reduce(
-    (sum, task) => sum + (task.startedAt === undefined ? 0 : (task.finishedAt ?? now) - task.startedAt),
-    0,
-  )
-  const f = overall(t) / 100
-  if (f < 0.1 || f >= 1 || spent < 60000) return undefined
+  const total = t.tasks.reduce((sum, task) => sum + task.weight, 0)
+  if (total === 0) return undefined
+  let spent = 0
+  let timedDone = 0
+  let done = 0
+  for (const task of t.tasks) {
+    const share = (task.weight * task.progress) / 100
+    done += share
+    if (task.startedAt === undefined) continue
+    spent += spentMs(task, now, t.pausedAt)
+    timedDone += share
+  }
+  const remaining = total - done
+  if (timedDone / total < 0.1 || remaining <= 0 || spent < 60000) return undefined
 
-  return `~${duration((spent * (1 - f)) / f)} left`
+  return `~${duration((spent / timedDone) * remaining)} left`
 }
 
 function fromList(list: unknown, previous: Tracker, now: number): TrackerTask[] {
@@ -172,18 +247,26 @@ function fromList(list: unknown, previous: Tracker, now: number): TrackerTask[] 
   return out
 }
 
-/** Completed work over total identified work, weighted by effort. */
+function isAllDone(t: Tracker): boolean {
+  return t.tasks.length > 0 && t.tasks.every(task => task.status === 'completed')
+}
+
+/**
+ * Completed work over total identified work, weighted by effort. Reads 100
+ * only when every task is done: rounding never claims it early.
+ */
 export function overall(t: Tracker): number {
   const total = t.tasks.reduce((sum, task) => sum + task.weight, 0)
   if (total === 0) return 0
   const done = t.tasks.reduce((sum, task) => sum + (task.weight * task.progress) / 100, 0)
+  const pct = Math.round((100 * done) / total)
 
-  return Math.round((100 * done) / total)
+  return pct >= 100 && !isAllDone(t) ? 99 : pct
 }
 
 function heading(t: Tracker): string {
   if (t.tasks.length === 0) return 'NO TASKS YET'
-  if (t.tasks.every(task => task.status === 'completed')) return 'COMPLETE'
+  if (isAllDone(t)) return 'COMPLETE'
   if (t.isInterrupted) return 'PAUSED'
   const active = t.tasks.some(task => task.status === 'in_progress')
   if (!active && (t.blocker || t.tasks.some(task => task.status === 'blocked'))) return 'BLOCKED'
@@ -202,7 +285,7 @@ const MARK: Record<TrackerStatus, string> = {
 function snapshot(t: Tracker): string {
   if (t.tasks.length === 0) return 'Session progress tracker: no tasks recorded yet.'
   const lines = t.tasks.map(task => {
-    const pct = task.status === 'in_progress' || task.status === 'blocked' ? ` ${task.progress}%` : ''
+    const pct = isActive(task.status) && !task.isProgressUnknown ? ` ${task.progress}%` : ''
     const note = task.note ? ` (${task.note})` : ''
 
     return `${MARK[task.status]} id=${task.id} w=${task.weight}${pct} ${task.title}${note}`
@@ -214,17 +297,17 @@ function snapshot(t: Tracker): string {
 }
 
 // The model and effort stay in the pane: Claude Code's own footer already shows
-// the effort, and a status entry with no tasks is noise.
-function statusLine(t: Tracker, limitResetsAt?: string): string | undefined {
+// the effort, and a status entry with no tasks is noise. `limit` is the reset
+// time of a usage limit still in force, as activeLimit gives it.
+export function statusLine(t: Tracker, limit?: string): string | undefined {
   if (t.tasks.length === 0) return undefined
   const done = t.tasks.filter(task => task.status === 'completed').length
   const active = t.tasks.find(task => task.status === 'in_progress')
-  const now = active ? ` · ${active.title} ${active.progress}%` : ''
+  const now = active ? ` · ${active.title}${active.isProgressUnknown ? '' : ` ${active.progress}%`}` : ''
   const flag = t.blocker ? ' · needs you' : ''
+  const until = limit ? ` · usage limit until ${limit}` : ''
 
-  const limit = limitResetsAt ? ` · usage limit until ${clockTime(limitResetsAt)}` : ''
-
-  return `◐ ${overall(t)}% · ${done}/${t.tasks.length}${now}${flag}${limit}`
+  return `◐ ${overall(t)}% · ${done}/${t.tasks.length}${now}${flag}${until}`
 }
 
 function isTracker(v: unknown): v is Tracker {
@@ -234,6 +317,22 @@ function isTracker(v: unknown): v is Tracker {
     Array.isArray((v as Tracker).tasks) &&
     typeof (v as Tracker).updatedAt === 'number'
   )
+}
+
+/** Moves the clocks of unfinished tasks on past a pause, so idle time is not counted. */
+function resumeClocks(t: Tracker, now: number): Tracker {
+  if (t.pausedAt === undefined) return t
+  const gap = Math.max(0, now - t.pausedAt)
+  const { pausedAt: _p, ...rest } = t
+
+  return {
+    ...rest,
+    tasks: t.tasks.map(task =>
+      task.startedAt !== undefined && task.finishedAt === undefined
+        ? { ...task, startedAt: Math.min(now, task.startedAt + gap) }
+        : task,
+    ),
+  }
 }
 
 // ---------- the prompt section that keeps Claude updating the pane ----------
@@ -275,13 +374,28 @@ const SCHEMA = {
   required: ['tasks'],
 }
 
+/** Redraws the status line from the tracker and any usage limit still in force. */
+async function refreshStatus($: EngineInterface): Promise<void> {
+  const t = await read($, tracker)
+  const r = await read($, runtime)
+  $.ui.status(statusLine(t, activeLimit(r, await $.clock.now())))
+}
+
+/**
+ * Saves the list under the session's id for a resume. The store lists keys in
+ * insertion order and a re-set keeps a key's place, so the current session's key
+ * moves to the end before the oldest beyond STORE_KEEP go: a resumed old session
+ * is never the one dropped.
+ */
 async function persist($: EngineInterface, t: Tracker): Promise<void> {
-  $.ui.status(statusLine(t))
+  await refreshStatus($)
   try {
-    const id = await $.session.id()
-    await $.store.set(STORE_PREFIX + id, t)
+    const key = STORE_PREFIX + (await $.session.id())
     const keys = (await $.store.keys()).filter(k => k.startsWith(STORE_PREFIX))
-    for (const old of keys.slice(0, Math.max(0, keys.length - STORE_KEEP))) await $.store.delete(old)
+    if (keys.includes(key) && keys[keys.length - 1] !== key) await $.store.delete(key)
+    await $.store.set(key, t)
+    const ordered = [...keys.filter(k => k !== key), key]
+    for (const old of ordered.slice(0, Math.max(0, ordered.length - STORE_KEEP))) await $.store.delete(old)
   } catch {
     // Persistence is best effort: the pane keeps working from $.state.
   }
@@ -293,19 +407,30 @@ async function commit(
 ): Promise<Tracker> {
   const before = await read($, tracker)
   const now = await $.clock.now()
-  await update($, tracker, t => ({ ...change(t, now), updatedAt: now }))
+  let finished: TrackerTask[] = []
+  await update($, tracker, t => {
+    const next = change(t, now)
+    const wasDone = new Set(t.tasks.filter(task => task.status === 'completed').map(task => task.id))
+    finished = []
+    // Each task's first completion is counted once: a reopened task is not journaled twice.
+    const tasks = next.tasks.map(task => {
+      if (task.status !== 'completed' || task.loggedAt !== undefined || wasDone.has(task.id)) return task
+      const logged = { ...task, loggedAt: now }
+      finished.push(logged)
+
+      return logged
+    })
+
+    return { ...next, tasks, updatedAt: now }
+  })
   const next = await read($, tracker)
   // The pane appears with the first task, not before: an empty one is noise.
   if (before.tasks.length === 0 && next.tasks.length > 0 && !(await read($, collapsed))) void openPane($)
   await persist($, next)
   await alert($, before, next)
-  await journal($, before, next, now)
+  await journal($, finished, now)
 
   return next
-}
-
-function isAllDone(t: Tracker): boolean {
-  return t.tasks.length > 0 && t.tasks.every(task => task.status === 'completed')
 }
 
 /**
@@ -314,8 +439,9 @@ function isAllDone(t: Tracker): boolean {
  */
 async function alert($: EngineInterface, before: Tracker, after: Tracker): Promise<void> {
   let text: string | undefined
+  const n = after.tasks.length
   if (after.blocker && after.blocker !== before.blocker) text = `Claude needs you: ${after.blocker}`
-  else if (isAllDone(after) && !isAllDone(before)) text = `All ${after.tasks.length} tasks done.`
+  else if (isAllDone(after) && !isAllDone(before)) text = n === 1 ? 'The task is done.' : `All ${n} tasks done.`
   if (text === undefined) return
   try {
     await $.ui.notify(text, { title: 'Claude Code progress' })
@@ -324,12 +450,14 @@ async function alert($: EngineInterface, before: Tracker, after: Tracker): Promi
   }
 }
 
-function pad(n: number): string {
-  return String(n).padStart(2, '0')
-}
-
-/** The `journal` option: off unless the person turns it on. */
+/** The plugin's options, read at each load. */
 let isJournalOn = false
+let isToolOn = true
+/** Set by a /clear or a switch to another session: the next prompt looks for its stored list. */
+let needsRestore = false
+let ticker: { cancel: () => void } | undefined
+/** The effort the person's settings name, read once a session starts. */
+let settingsEffort: string | undefined
 
 /**
  * The private journal folder, never in a repository, or undefined while the
@@ -350,55 +478,80 @@ async function journalDir($: EngineInterface): Promise<string | undefined> {
 /**
  * Appends each task that just finished to today's journal file, one line each:
  * `- 14:32 · <project> · <task> (12m)`. Evidence for a standup, not the log itself.
+ *
+ * Several sessions share the file, so each append is a versioned write that
+ * retries when another session wrote first, instead of overwriting its lines.
  */
-async function journal($: EngineInterface, before: Tracker, after: Tracker, now: number): Promise<void> {
-  const wasDone = new Set(before.tasks.filter(t => t.status === 'completed').map(t => t.id))
-  const finished = after.tasks.filter(t => t.status === 'completed' && !wasDone.has(t.id))
+async function journal($: EngineInterface, finished: TrackerTask[], now: number): Promise<void> {
   if (finished.length === 0) return
   try {
     const dir = await journalDir($)
     if (dir === undefined) return
-    const d = new Date()
+    const d = new Date(now)
     const day = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
     const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`
     const project = (await $.session.cwd()).split(/[\\/]/).filter(Boolean).pop() ?? 'unknown'
     const path = `${dir}/${day}.md`
-    const existing = (await $.fs.exists(path)) ? await $.fs.read(path) : `# Claude progress journal — ${day}\n\n`
-    const lines = finished.map(t => {
-      const spent = taskTime(t, now)
+    const added = finished
+      .map(t => {
+        const spent = taskTime(t, now)
 
-      return `- ${time} · ${project} · ${t.title}${spent ? ` (${spent})` : ''}`
-    })
-    await $.fs.write(path, `${existing.replace(/\n*$/, '\n')}${lines.join('\n')}\n`)
+        return `- ${time} · ${project} · ${t.title}${spent ? ` (${spent})` : ''}`
+      })
+      .join('\n')
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const isThere = await $.fs.exists(path)
+      const version = isThere ? (await $.fs.stat(path)).version : 0
+      const existing = isThere ? await $.fs.read(path) : `# Claude progress journal — ${day}\n\n`
+      const text = `${existing.replace(/\n*$/, '\n')}${added}\n`
+      if (version === undefined) {
+        // Nothing to condition on here: a plain write is the best on offer.
+        await $.fs.write(path, text)
+
+        return
+      }
+      if ((await $.fs.write(path, text, { ifVersion: version })).isSet) return
+    }
   } catch {
     // The journal is a nice-to-have: the tracker keeps working without it.
   }
 }
 
 /**
- * The session's effort level when a request does not say: CLAUDE_EFFORT where
- * the engine sets it, else the `effortLevel` in the person's settings.
+ * The effort level the session starts at: CLAUDE_EFFORT where the engine sets
+ * it, else the `effortLevel` of the settings files, the most specific winning
+ * (user, then the project's shared, then its local settings).
  */
-async function currentEffort($: EngineInterface): Promise<string | undefined> {
+async function startingEffort($: EngineInterface, cwd: string): Promise<string | undefined> {
   try {
     const env = asString(await $.env.get('CLAUDE_EFFORT'))
     if (env) return env
   } catch {
     // No such variable here: try the settings.
   }
+  const files: string[] = []
   try {
     const config = await $.env.get('CLAUDE_CONFIG_DIR')
     const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
     const base = config ?? (home ? `${home}/.claude` : undefined)
-    if (base === undefined) return undefined
-    const path = `${base.replace(/[\\/]+$/, '')}/settings.json`
-    if (!(await $.fs.exists(path))) return undefined
-    const level = (JSON.parse(await $.fs.read(path)) as { effortLevel?: unknown }).effortLevel
-
-    return asString(level)
+    if (base !== undefined) files.push(`${base.replace(/[\\/]+$/, '')}/settings.json`)
   } catch {
-    return undefined
+    // No home known: the project's settings may still say.
   }
+  const root = cwd.replace(/[\\/]+$/, '')
+  files.push(`${root}/.claude/settings.json`, `${root}/.claude/settings.local.json`)
+  let level: string | undefined
+  for (const path of files) {
+    try {
+      if (!(await $.fs.exists(path))) continue
+      const found = asString((JSON.parse(await $.fs.read(path)) as { effortLevel?: unknown }).effortLevel)
+      if (found) level = found
+    } catch {
+      // Unreadable or not JSON: the others still count.
+    }
+  }
+
+  return level
 }
 
 /** Transparent: the surface paints no fill under the body, so what is behind shows through. */
@@ -412,65 +565,169 @@ async function collapse($: EngineInterface): Promise<void> {
   await $.ui.close({ id: PANE })
 }
 
+/**
+ * Brings back the list stored for this session, when the pane has none: a
+ * resumed session, or one switched to in this process. Helpers that were running
+ * died with the process before, and the time since the last update is a pause.
+ */
+async function restore($: EngineInterface): Promise<boolean> {
+  if ((await read($, tracker)).tasks.length > 0) return false
+  try {
+    const stored = await $.store.get(STORE_PREFIX + (await $.session.id()))
+    if (!isTracker(stored) || stored.tasks.length === 0) return false
+    await update($, tracker, () => ({
+      ...stored,
+      pausedAt: stored.pausedAt ?? stored.updatedAt,
+      helpers: (stored.helpers ?? []).map(h =>
+        h.status === 'running' ? { ...h, status: 'stopped' as const, finishedAt: stored.updatedAt } : h,
+      ),
+    }))
+    await update($, resync, () => true)
+
+    return true
+  } catch {
+    // Nothing stored, or the store is unavailable: start empty.
+    return false
+  }
+}
+
+/**
+ * Settles helpers whose report never came: the agent list says how they ended;
+ * one it no longer knows, past a grace period, is stopped.
+ */
+async function reconcileHelpers($: EngineInterface, now: number): Promise<void> {
+  const running = ((await read($, tracker)).helpers ?? []).filter(h => h.status === 'running')
+  if (running.length === 0) return
+  let agents: { id: string; status: string }[]
+  try {
+    agents = await $.agent.list()
+  } catch {
+    return
+  }
+  const byId = new Map(agents.map(a => [a.id, a.status]))
+  const ended = (h: TrackerHelper): TrackerHelper['status'] | undefined => {
+    const status = byId.get(h.id)
+    if (status === 'completed') return 'done'
+    if (status === 'failed') return 'failed'
+    if (status === 'killed') return 'stopped'
+    if (status === undefined && now - h.startedAt > HELPER_GRACE_MS) return 'stopped'
+
+    return undefined
+  }
+  if (!running.some(h => ended(h) !== undefined)) return
+  await commit($, prev => ({
+    ...prev,
+    helpers: (prev.helpers ?? []).map(h => {
+      const status = h.status === 'running' ? ended(h) : undefined
+
+      return status ? { ...h, status, finishedAt: now } : h
+    }),
+  }))
+}
+
+/** Once a minute: settle helpers, end an expired usage limit, redraw running clocks. */
+async function minute($: EngineInterface): Promise<void> {
+  const now = await $.clock.now()
+  await reconcileHelpers($, now)
+  const r = await read($, runtime)
+  if (r.limitResetsAt && activeLimit(r, now) === undefined) {
+    await update($, runtime, ({ limitResetsAt: _l, ...rest }) => rest)
+    await refreshStatus($)
+  }
+  const t = await read($, tracker)
+  const busy =
+    (t.pausedAt === undefined && t.tasks.some(task => task.status === 'in_progress')) ||
+    (t.helpers ?? []).some(h => h.status === 'running')
+  if (busy) await update($, tick, n => n + 1)
+}
+
+/** True when a mirrored task tool may write the list: Claude's own tool has not taken it. */
+function isMirrorOwner(t: Tracker): boolean {
+  return t.source !== 'tool' || t.tasks.length === 0
+}
+
 export const register: Register = (on, options) => {
-  isJournalOn = (options as { journal?: unknown } | undefined)?.journal === true
+  const opts = options as { journal?: unknown; instructions?: unknown } | undefined
+  isJournalOn = opts?.journal === true
+  isToolOn = opts?.instructions !== false
 
   on('session.start', async ($, e, next) => {
-    await $.tool.register({
-      name: 'update_progress',
-      description:
-        "Updates the person's live Session Progress pane. Send the full ordered task list every call; see the system prompt's 'Session progress tracker' section.",
-      inputSchema: SCHEMA,
-      isDeferred: false,
-    })
+    if (isToolOn) {
+      await $.tool.register({
+        name: 'update_progress',
+        description:
+          "Updates the person's live Session Progress pane. Send the full ordered task list every call; see the system prompt's 'Session progress tracker' section.",
+        inputSchema: SCHEMA,
+        isDeferred: false,
+      })
+    }
     try {
       await $.command.register({
         name: 'tracker',
-        description: 'Session progress pane: /tracker [show|collapse|expand|reset]',
-        argumentHint: '[show|collapse|expand|reset]',
+        description: 'Session progress pane: /tracker [show|hide|reset]',
+        argumentHint: '[show|hide|reset]',
       })
     } catch {
       // A clashing command name must not stop the pane from opening.
     }
 
     // A resumed session gets its tracker back; a reload keeps $.state already.
-    const current = await read($, tracker)
-    if (current.tasks.length === 0) {
-      try {
-        const stored = await $.store.get(STORE_PREFIX + (await $.session.id()))
-        if (isTracker(stored) && stored.tasks.length > 0) {
-          await update($, tracker, () => stored)
-          await update($, resync, () => true)
-        }
-      } catch {
-        // Nothing stored, or the store is unavailable: start empty.
-      }
-    }
+    await restore($)
     let model: string | undefined
     try {
       model = await $.session.model()
     } catch {
       // Not known yet: the first model request fills it in.
     }
-    const effort = await currentEffort($)
+    settingsEffort = await startingEffort($, e.cwd)
     await update($, runtime, r => {
       const m = r.model ?? model
-      const level = r.effort ?? effort
+      const level = r.effort ?? settingsEffort
 
-      return { ...(m ? { model: m } : {}), ...(level ? { effort: level } : {}) }
+      return { ...r, ...(m ? { model: m } : {}), ...(level ? { effort: level } : {}) }
     })
-    $.ui.status(statusLine(await read($, tracker)))
+    await refreshStatus($)
     if (e.isInteractive && !(await read($, collapsed)) && (await read($, tracker)).tasks.length > 0) void openPane($)
-    // Elapsed times move on their own: redraw once a minute, only while something runs.
-    $.clock.every(60000, () => {
-      void (async () => {
-        const now = await read($, tracker)
-        const busy =
-          now.tasks.some(task => task.status === 'in_progress') ||
-          (now.helpers ?? []).some(h => h.status === 'running')
-        if (busy) await update($, tick, n => n + 1)
-      })()
+    // A reload runs this again: one timer, never a stack of them.
+    ticker?.cancel()
+    ticker = $.clock.every(60000, () => {
+      void minute($)
     })
+
+    return next(e)
+  })
+
+  // A /clear or a switch to another session ends this one in the same process,
+  // and no session.start follows: the next session starts from its own list.
+  on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      const now = await $.clock.now()
+      await update($, tracker, () => ({ ...EMPTY, updatedAt: now }))
+      await update($, resync, () => false)
+      await update($, runtime, ({ contextPercent: _c, ...r }) => r)
+      try {
+        await $.ui.close({ id: PANE })
+      } catch {
+        // Already closed.
+      }
+      $.ui.status(undefined)
+      needsRestore = true
+    }
+
+    return next(e)
+  })
+
+  // Task clocks run only while the session works: idle, or waiting on the
+  // person, they stop, and pick up where they were on the next busy spell.
+  on('session.state', async ($, e, next) => {
+    const t = await read($, tracker)
+    if (t.tasks.length > 0) {
+      if (e.status === 'busy' && t.pausedAt !== undefined) {
+        await commit($, (prev, now) => resumeClocks(prev, now))
+      } else if (e.status !== 'busy' && t.pausedAt === undefined && t.tasks.some(task => isActive(task.status))) {
+        await commit($, (prev, now) => ({ ...prev, pausedAt: now }))
+      }
+    }
 
     return next(e)
   })
@@ -481,11 +738,10 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined) {
       const was = await read($, runtime)
       // A step often carries no effort (a tool-result step, a model that paces
-      // itself): keep what is known rather than blank it.
-      const effort = e.effort !== undefined ? String(e.effort) : ((await currentEffort($)) ?? was.effort)
+      // itself): keep what is known rather than blank it or go back to settings.
+      const effort = e.effort !== undefined ? String(e.effort) : (was.effort ?? settingsEffort)
       if (was.model !== e.model || was.effort !== effort) {
-        await update($, runtime, () => ({ model: e.model, ...(effort ? { effort } : {}) }))
-        $.ui.status(statusLine(await read($, tracker)))
+        await update($, runtime, r => ({ ...r, model: e.model, ...(effort ? { effort } : {}) }))
       }
     }
 
@@ -508,7 +764,7 @@ export const register: Register = (on, options) => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined && (await read($, runtime)).limitResetsAt) {
       await update($, runtime, ({ limitResetsAt: _l, ...r }) => r)
-      $.ui.status(statusLine(await read($, tracker)))
+      await refreshStatus($)
     }
 
     return next(e)
@@ -526,11 +782,12 @@ export const register: Register = (on, options) => {
       if (full?.resetsAt) {
         const resetsAt = full.resetsAt
         await update($, runtime, r => ({ ...r, limitResetsAt: resetsAt }))
+        await refreshStatus($)
         const t = await read($, tracker)
-        $.ui.status(statusLine(t, resetsAt))
         if (t.tasks.some(task => task.status === 'in_progress')) {
           try {
-            await $.ui.notify(`Usage limit reached: send a prompt after ${clockTime(resetsAt)} to continue.`, {
+            const at = clockTime(resetsAt, await $.clock.now())
+            await $.ui.notify(`Usage limit reached: send a prompt after ${at} to continue.`, {
               title: 'Claude Code progress',
             })
           } catch {
@@ -560,12 +817,15 @@ export const register: Register = (on, options) => {
     const t = await commit($, (prev, now) => {
       const blocker =
         typeof input.blocker === 'string' ? asString(input.blocker) : prev.blocker
+      // Claude is at work: any pause is over, and its own tool now owns the list.
+      const live = resumeClocks(prev, now)
 
       return {
-        ...prev,
-        tasks: fromList(input.tasks, prev, now),
+        ...live,
+        tasks: fromList(input.tasks, live, now),
         ...(blocker ? { blocker } : { blocker: undefined }),
         isInterrupted: false,
+        source: 'tool',
       }
     })
     if (!(await read($, collapsed))) void openPane($)
@@ -585,7 +845,7 @@ export const register: Register = (on, options) => {
       const isDone = res.status === 'completed'
       const helper: TrackerHelper = {
         id: String(res.agentId),
-        label: e.description,
+        label: oneLine(e.description) ?? 'Helper agent',
         ...(parent ? { parentId: parent.id } : {}),
         status: isDone ? 'done' : 'running',
         startedAt: now,
@@ -611,13 +871,11 @@ export const register: Register = (on, options) => {
     await update($, tick, n => n + 1)
     const t = await read($, tracker)
     if ((t.helpers ?? []).some(h => h.id === e.agentId && h.status === 'running')) {
+      const status: TrackerHelper['status'] =
+        e.status === 'completed' ? 'done' : e.status === 'stopped' ? 'stopped' : 'failed'
       await commit($, (prev, now) => ({
         ...prev,
-        helpers: (prev.helpers ?? []).map(h =>
-          h.id === e.agentId
-            ? { ...h, status: e.status === 'completed' ? 'done' : 'failed', finishedAt: now }
-            : h,
-        ),
+        helpers: (prev.helpers ?? []).map(h => (h.id === e.agentId ? { ...h, status, finishedAt: now } : h)),
       }))
     }
 
@@ -626,10 +884,21 @@ export const register: Register = (on, options) => {
 
   // ---------- mirror Claude Code's own task tools, when the model uses them ----------
 
+  // A subagent's TaskCreate and TaskUpdate write the session's one shared task
+  // list, so those are mirrored from any agent; TodoWrite is each agent's own.
+  // Once Claude uses update_progress, that list is the pane's and these stand aside.
+
   on('tool.call', { tool: 'TodoWrite' }, async ($, e, next) => {
     const ran = await next(e)
     if (e.tool === 'TodoWrite' && !e.agentId && !ran.isError && !('deny' in ran && ran.deny)) {
-      await commit($, (prev, now) => ({ ...prev, tasks: fromList(e.todos, prev, now), isInterrupted: false }))
+      if (isMirrorOwner(await read($, tracker))) {
+        await commit($, (prev, now) => ({
+          ...prev,
+          tasks: fromList(e.todos, prev, now),
+          isInterrupted: false,
+          source: 'mirror',
+        }))
+      }
     }
 
     return ran
@@ -639,12 +908,14 @@ export const register: Register = (on, options) => {
     const ran = await next(e)
     if (e.tool === 'TaskCreate' && !ran.isError && ran.result) {
       const made = (ran.result as { task?: { id?: string; subject?: string } }).task
-      if (made?.id && made.subject) {
+      const title = oneLine(made?.subject)
+      if (made?.id && title && isMirrorOwner(await read($, tracker))) {
         await commit($, prev => ({
           ...prev,
+          source: 'mirror',
           tasks: prev.tasks.some(t => t.id === made.id)
             ? prev.tasks
-            : [...prev.tasks, { id: String(made.id), title: String(made.subject), status: 'pending', progress: 0, weight: 1 }],
+            : [...prev.tasks, { id: String(made.id), title, status: 'pending', progress: 0, weight: 1 }],
         }))
       }
     }
@@ -654,19 +925,33 @@ export const register: Register = (on, options) => {
 
   on('tool.call', { tool: 'TaskUpdate' }, async ($, e, next) => {
     const ran = await next(e)
-    if (e.tool === 'TaskUpdate' && !ran.isError) {
+    if (e.tool === 'TaskUpdate' && !ran.isError && isMirrorOwner(await read($, tracker))) {
       await commit($, (prev, now) => ({
         ...prev,
         isInterrupted: false,
+        source: 'mirror',
         tasks:
           e.status === 'deleted'
             ? prev.tasks.filter(t => t.id !== e.taskId)
             : prev.tasks.map(t => {
                 if (t.id !== e.taskId) return t
-                const status = (e.status as TrackerStatus | undefined) ?? t.status
+                const status = STATUSES.includes(e.status as TrackerStatus) ? (e.status as TrackerStatus) : t.status
                 const progress = status === 'completed' ? 100 : status === 'pending' ? 0 : t.progress
+                // These tools never send a %: an open task's is unknown unless one was given before.
+                const isProgressUnknown = isActive(status) && (t.isProgressUnknown === true || !isActive(t.status))
+                const { isProgressUnknown: _u, ...rest } = t
 
-                return stamp(t, { ...t, status, progress, title: e.subject ?? t.title }, now)
+                return stamp(
+                  t,
+                  {
+                    ...rest,
+                    status,
+                    progress,
+                    title: oneLine(e.subject) ?? t.title,
+                    ...(isProgressUnknown ? { isProgressUnknown } : {}),
+                  },
+                  now,
+                )
               }),
       }))
     }
@@ -678,6 +963,7 @@ export const register: Register = (on, options) => {
 
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
+    if (!isToolOn) return composed
 
     return {
       sections: [
@@ -701,16 +987,24 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
+    if (needsRestore) {
+      needsRestore = false
+      if (await restore($)) {
+        await refreshStatus($)
+        if (!(await read($, collapsed))) void openPane($)
+      }
+    }
     if (e.command || !(await read($, resync))) return next(e)
     const t = await read($, tracker)
     await update($, resync, () => false)
     if (t.tasks.length === 0) return next(e)
+    const how = isToolOn ? ` and keep it updated with ${TOOL}` : ''
 
     return next({
       ...e,
       context: [
         ...(e.context ?? []),
-        `${snapshot(t)}\nThis is the tracker's current state after a compaction or resume: continue from it and keep it updated with ${TOOL}.`,
+        `${snapshot(t)}\nThis is the tracker's current state after a compaction or resume: continue from it${how}.`,
       ],
     })
   })
@@ -738,6 +1032,9 @@ export const register: Register = (on, options) => {
       await collapse($)
 
       return { text: 'Progress pane hidden. /tracker brings it back.' }
+    }
+    if (arg !== '' && arg !== 'show' && arg !== 'expand') {
+      return { text: `Unknown option "${arg}". Use /tracker, /tracker hide or /tracker reset.` }
     }
     await update($, collapsed, () => false)
     const opened = await openPane($)
@@ -795,19 +1092,37 @@ export const register: Register = (on, options) => {
     } catch {
       // No agent list here: the task rows still show their helpers.
     }
-    const taskIds = new Set(t.tasks.map(task => task.id))
+
+    // A long list folds its older finished tasks into one row.
+    const finishedOrder = t.tasks
+      .filter(task => task.status === 'completed')
+      .sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0))
+    const folded = new Set(
+      t.tasks.length > FOLD_AFTER
+        ? finishedOrder.slice(0, Math.max(0, finishedOrder.length - FOLD_KEEP_DONE)).map(task => task.id)
+        : [],
+    )
+    const byId = new Map(t.tasks.map(task => [task.id, task]))
+    // A finished helper stays under an open task; under a finished task it goes,
+    // and one with no task shows only for a few minutes after it ends.
+    const isHelperShown = (h: TrackerHelper) => {
+      if (h.status === 'running') return true
+      const parent = h.parentId === undefined ? undefined : byId.get(h.parentId)
+      if (parent) return parent.status !== 'completed'
+
+      return now - (h.finishedAt ?? h.startedAt) < HELPER_LINGER_MS
+    }
     const helperRows = (parentId: string | undefined) =>
       helpers
         .filter(helper =>
-          parentId === undefined
-            ? !helper.parentId || !taskIds.has(helper.parentId)
-            : helper.parentId === parentId,
+          parentId === undefined ? !helper.parentId || !byId.has(helper.parentId) : helper.parentId === parentId,
         )
+        .filter(isHelperShown)
         .map(helper => {
           const time = duration((helper.finishedAt ?? now) - helper.startedAt)
 
           return (
-            <Text dimColor wrap="truncate-end">
+            <Text key={`helper-${helper.id}`} dimColor wrap="truncate-end">
               {'    ↳ '}
               {helper.label} · {helper.status} {time}
             </Text>
@@ -819,7 +1134,7 @@ export const register: Register = (on, options) => {
         <Box flexDirection="row">
           <Text bold>{heading(t)}</Text>
           <Text> {pct}%</Text>
-          {t.blocker ? <Text dimColor> · needs you</Text> : null}
+          {t.blocker ? <Text color="warning"> · needs you</Text> : null}
         </Box>
       )
     }
@@ -844,24 +1159,37 @@ export const register: Register = (on, options) => {
         {t.tasks.length === 0 && (
           <Text dimColor>Claude adds tasks here as soon as work starts.</Text>
         )}
+        {folded.size > 0 && (
+          <Text key="folded" dimColor>
+            {`${MARK.completed} ${folded.size} earlier task${folded.size === 1 ? '' : 's'} done`}
+          </Text>
+        )}
         {t.tasks.flatMap(task => {
-          const time = taskTime(task, now)
-          const pctText =
-            task.status === 'in_progress'
-              ? ` — ${task.progress}%${time ? ` · ${time}` : ''}`
-              : task.status === 'blocked'
-                ? ' — waiting on you'
-                : ''
+          if (folded.has(task.id)) return []
+          const time = taskTime(task, now, t.pausedAt)
+          const note = task.note ? ` · ${task.note}` : ''
+          let tail = ''
+          if (task.status === 'in_progress') {
+            const parts = [task.isProgressUnknown ? undefined : `${task.progress}%`, time].filter(Boolean)
+            tail = parts.length > 0 ? ` — ${parts.join(' · ')}` : ''
+          } else if (task.status === 'blocked') tail = ' — waiting on you'
           const row =
             task.status === 'completed' ? (
-              <Text dimColor wrap="truncate-end">
+              <Text key={task.id} dimColor wrap="truncate-end">
                 {MARK.completed} <Text strikethrough>{task.title}</Text>
                 {time ? ` ${time}` : ''}
               </Text>
             ) : (
-              <Text bold={task.status === 'in_progress'} dimColor={task.status === 'pending'} wrap="truncate-end">
+              <Text
+                key={task.id}
+                bold={task.status === 'in_progress'}
+                dimColor={task.status === 'pending'}
+                color={task.status === 'blocked' ? 'warning' : undefined}
+                wrap="truncate-end"
+              >
                 {MARK[task.status]} {task.title}
-                {pctText}
+                {tail}
+                {note}
               </Text>
             )
 
@@ -870,19 +1198,21 @@ export const register: Register = (on, options) => {
         {helperRows(undefined)}
         {others.length > 0 && <Text dimColor>{`Agents at work (${others.length}):`}</Text>}
         {others.slice(0, 6).map(a => (
-          <Text key={a.id} dimColor wrap="truncate-end">
+          <Text key={`agent-${a.id}`} dimColor wrap="truncate-end">
             {'    ↳ '}
             {a.label} · {a.status}
           </Text>
         ))}
         {others.length > 6 && <Text dimColor>{`    … and ${others.length - 6} more`}</Text>}
-        {limit && <Text bold>{`Usage limit reached: send a prompt after ${limit} to continue.`}</Text>}
+        {limit && (
+          <Text bold color="warning">{`Usage limit reached: send a prompt after ${limit} to continue.`}</Text>
+        )}
         {t.blocker && (
-          <Text dimColor maxLines={2}>
+          <Text bold color="warning" maxLines={2}>
             Needs you: {t.blocker}
           </Text>
         )}
-        {t.isInterrupted && <Text dimColor>Paused: the last turn was stopped.</Text>}
+        {t.isInterrupted && <Text color="warning">Paused: the last turn was stopped.</Text>}
       </Box>
     )
   })
